@@ -1,51 +1,40 @@
+from pathlib import Path
+
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+MODEL_PATH = Path(__file__).with_name("hand_landmarker.task")
+
+
 class HandTracker:
-    def __init__(self, model_path='hand_landmarker.task', max_hands=1):
-        base_options = python.BaseOptions(model_asset_path=model_path)
+    """Finds one hand per frame. Use it as a context manager to free the model."""
+
+    def __init__(self, model_path=MODEL_PATH):
         options = vision.HandLandmarkerOptions(
-            base_options=base_options,
-            num_hands=max_hands
+            base_options=python.BaseOptions(model_asset_path=str(model_path)),
+            # VIDEO mode follows the hand between frames instead of searching
+            # the whole image for a palm every time.
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
         )
         self.detector = vision.HandLandmarker.create_from_options(options)
+        self.last_ms = -1
 
-    def findHands(self, img, hand_no=0):
-        landmarks = []
-        # Convert OpenCV BGR to 
-        cv2.flip(img, 1, img)
-        imgRGB = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=imgRGB)
-        self.results = self.detector.detect(mp_image)
+    def findHand(self, img, now):
+        """Returns 21 (x, y) points in pixels, or None. now: seconds."""
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        self.last_ms = max(self.last_ms + 1, int(now * 1000))   # must increase
+        result = self.detector.detect_for_video(image, self.last_ms)
+        if not result.hand_landmarks:
+            return None
+        h, w = img.shape[:2]
+        return [(p.x * w, p.y * h) for p in result.hand_landmarks[0]]
 
-        if self.results.hand_landmarks:
-            myHand = self.results.hand_landmarks[hand_no]
-            h, w, c = img.shape 
-            for id, landmark in enumerate(myHand):
-                cx = int(landmark.x * w)
-                cy = int(landmark.y * h)
-                landmarks.append([id, cx, cy])
-                cv2.circle(img, (cx, cy), 5, (255, 0, 0), cv2.FILLED)
+    def __enter__(self):
+        return self
 
-        return img, landmarks
-        
-
-
-    def findIndexFingerTip(self,img) :
-
-        cv2.flip(img, 1,img)
-        img_RGB = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_RGB)
-
-        self.results = self.detector.detect(mp_image)
-        x,y = None, None
-        if self.results.hand_landmarks:
-            for hand in self.results.hand_landmarks:
-                index_finger_tip = hand[8]  # Index finger tip is the 8th landmark
-                x = int(index_finger_tip.x * img.shape[1])
-                y = int(index_finger_tip.y * img.shape[0])
-                cv2.circle(img, (x, y), 10, (0, 255, 0), cv2.FILLED)
-        
-        return (img ,x, y)
+    def __exit__(self, *_):
+        self.detector.close()
