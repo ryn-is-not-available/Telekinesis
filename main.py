@@ -1,44 +1,77 @@
+import argparse
+import sys
+import time
+
 import cv2
+
+import overlay
+from gestureEngine import GestureEngine
 from handTracker import HandTracker
-from gestureController import GestureController
-from videoStream import VideoStream
-from landmarks import landmark
+from videoStream import CameraError, VideoStream
 
-tracker = HandTracker()
-controller = GestureController()
+WINDOW = "Telekinesis"
 
-vs = VideoStream()
 
-try:
+def parseArgs():
+    parser = argparse.ArgumentParser(description="Control your PC with your hand.")
+    parser.add_argument("--camera", type=int, default=0, help="camera index (default: 0)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show the gestures without touching the mouse or keyboard")
+    return parser.parse_args()
+
+
+def run(stream, tracker, engine, controller):
+    last_action, action_time = None, 0.0
+    fps, previous = 0.0, time.monotonic()
+
     while True:
-        success, img = vs.read()
-        if not success:
-            break
-        
-        img, lm_list = tracker.findHands(img)
-        
-        if len(lm_list) == 0:
-            cv2.imshow("Air-Mouse Tracker", img)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
-            continue
+        img = cv2.flip(stream.read(), 1)    # mirror, so right is right
+        now = time.monotonic()
+        hand = tracker.findHand(img, now)
+        result = engine.update(hand, (img.shape[1], img.shape[0]), now)
+        if controller:
+            controller.apply(result)
 
-        thumb_tip = lm_list[landmark.THUMB_TIP][1:]
-        index_tip = lm_list[landmark.INDEX_TIP][1:]
-        middle_tip = lm_list[landmark.MIDDLE_TIP][1:]
+        if result.action:
+            last_action, action_time = result.action, now
+        elif now - action_time > 1.0:
+            last_action = None
+        fps += 0.1 * (1 / max(now - previous, 1e-3) - fps)
+        previous = now
 
-        is_gesture_active = controller.fistControlGesture(lm_list)
+        overlay.draw(img, hand, engine, last_action, fps)
+        cv2.imshow(WINDOW, img)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            return
 
-        if not is_gesture_active:
-            controller.moveCursor(index_tip[0], index_tip[1])
-            controller.handleClick(thumb_tip, middle_tip)
 
-        label = "FIST" if controller.isFist(lm_list) else "OPEN"
-        cv2.putText(img, label, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        cv2.imshow("Air-Mouse Tracker", img)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+def main():
+    args = parseArgs()
+    controller, failsafe = None, ()
+    if not args.dry_run:
+        import pyautogui  # imported late: it needs a real desktop
 
-finally:
-    vs.release()
-    cv2.destroyAllWindows()
+        from gestureController import GestureController
+        controller, failsafe = GestureController(), pyautogui.FailSafeException
+
+    stream = None
+    try:
+        stream = VideoStream(args.camera)
+        with HandTracker() as tracker:
+            run(stream, tracker, GestureEngine(), controller)
+    except CameraError as error:
+        sys.exit(str(error))
+    except failsafe:
+        print("Stopped: the mouse was pushed into a corner of the screen.")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if controller:
+            controller.release()
+        if stream:
+            stream.release()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
